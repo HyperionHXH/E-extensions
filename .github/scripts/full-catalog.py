@@ -54,12 +54,14 @@ def command(*args):
 
 def certificate(output):
     digests = re.findall(
-        r"^(?:Signer #\d+|V[1-4] Signer):? certificate SHA-256 digest:[ \t]*([0-9a-fA-F:]+)[ \t]*$",
+        r"^([^\r\n]+) certificate SHA-256 digest:[ \t]*([0-9a-fA-F:]+)[ \t]*$",
         output,
         re.MULTILINE,
     )
-    if not digests or {value.replace(":", "").lower() for value in digests} != {CERT}:
-        raise ValueError("Artifact does not have the Hyperion certificate")
+    signers = [(label, value.replace(":", "").lower()) for label, value in digests
+               if not label.startswith("Source Stamp Signer")]
+    if {value for _, value in signers} != {CERT}:
+        raise ValueError(f"Artifact does not have the Hyperion certificate; verifier reported {signers}")
 
 
 def sign(source, artifacts, output, modules, tag, revision, apksigner, aapt, keystore):
@@ -76,7 +78,10 @@ def sign(source, artifacts, output, modules, tag, revision, apksigner, aapt, key
             raise ValueError(f"Duplicate build artifact: {apk.name}")
         signing = (apksigner, "sign", "--ks", str(keystore), "--ks-key-alias", "eextensions",
                    "--ks-pass", "env:SIGNING_PASSWORD", "--key-pass", "env:SIGNING_PASSWORD")
-        command(*signing, "--v4-signing-enabled", "false", "--out", str(signed_apk), str(apk))
+        # Match the maintained APKs: v2 covers every supported device (API 26+).
+        command(*signing, "--v1-signing-enabled", "false", "--v2-signing-enabled", "true",
+                "--v3-signing-enabled", "false", "--v4-signing-enabled", "false",
+                "--out", str(signed_apk), str(apk))
         command(*signing, "--min-sdk-version", "26", "--v1-signing-enabled", "true",
                 "--v2-signing-enabled", "false", "--v3-signing-enabled", "false",
                 "--v4-signing-enabled", "false", "--out", str(signed_jar), str(jar))

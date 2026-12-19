@@ -33,7 +33,7 @@ class FullCatalogTest(unittest.TestCase):
         catalog.assemble(self.shards, self.plan, self.own, self.output, 'upstream', 'maintained')
 
     def test_verifier_accepts_each_output_format_and_rejects_other_signers(self):
-        for prefix in ("Signer #1", "V1 Signer:", "V2 Signer:", "V3 Signer:"):
+        for prefix in ("Signer #1", "Signer:", "V1 Signer:", "V2 Signer:", "V3.0 Signer (SDK 28-32):"):
             with self.subTest(prefix=prefix):
                 valid = f"{prefix} certificate SHA-256 digest: {catalog.CERT}\n"
                 catalog.certificate(valid)
