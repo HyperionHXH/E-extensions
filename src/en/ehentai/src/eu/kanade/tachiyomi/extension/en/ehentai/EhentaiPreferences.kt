@@ -234,7 +234,7 @@ class EhentaiPreferences(
         ListPreference(context).apply {
             key = PREF_IMAGE_QUALITY
             title = "图片质量 (Image quality)"
-            summary = "原图需要有效登录 Cookie；获取失败时自动回退标准图"
+            summary = "原图需要有效登录 Cookie；原图获取失败时会报错，不会自动改用标准图"
             entries = arrayOf("标准图（默认）", "原图")
             entryValues = arrayOf(QUALITY_STANDARD, QUALITY_ORIGINAL)
             setDefaultValue(QUALITY_STANDARD)

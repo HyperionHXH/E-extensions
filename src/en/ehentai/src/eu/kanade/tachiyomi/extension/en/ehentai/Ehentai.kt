@@ -16,6 +16,8 @@ import keiyoushi.network.addCookie
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
 import keiyoushi.utils.getPreferencesLazy
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -100,6 +102,7 @@ abstract class Ehentai :
     private val nextPageCursors = ConcurrentHashMap<String, String>()
     private val watchedSeenUrls = ConcurrentHashMap<String, MutableSet<String>>()
     private val imageUrlCache = ConcurrentHashMap<String, String>()
+    private val pendingImageUrls = ConcurrentHashMap<String, CompletableDeferred<String>>()
     private val lastPageRequestAt = AtomicLong(0L)
     private val accountTagSyncMutex = Mutex()
 
@@ -230,8 +233,10 @@ abstract class Ehentai :
         var pageUrl = url
         var html = try {
             fetchPageHtmlWithRetry(url)
+        } catch (error: CancellationException) {
+            throw error
         } catch (error: Exception) {
-            if (!url.contains("/favorites.php")) throw error
+            if (!url.contains("/favorites.php") || error !is EhentaiLoginRequiredException) throw error
             val mirrorUrl = alternateMirrorUrl(url) ?: throw error
             pageUrl = mirrorUrl
             fetchPageHtmlWithRetry(mirrorUrl)
@@ -329,6 +334,7 @@ abstract class Ehentai :
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val galleryUrl = absoluteUrl(chapter.url).toHttpUrl()
         val viewerUrls = ArrayList<String>()
+        val seenViewerUrls = HashSet<String>()
         var thumbnailPage = 0
         var expectedThumbnailPages: Int? = null
 
@@ -358,7 +364,7 @@ abstract class Ehentai :
                     else -> parseThumbnailPageCount(document)
                 }
             }
-            val newLinks = links.filter { it !in viewerUrls }
+            val newLinks = links.filter { seenViewerUrls.add(it) }
             val expectedPages = expectedThumbnailPages
             if (expectedPages != null && thumbnailPage + 1 < expectedPages &&
                 (links.isEmpty() || newLinks.isEmpty())
@@ -383,12 +389,30 @@ abstract class Ehentai :
 
     override suspend fun getImageUrl(page: Page): String = resolveImageUrl(page.url)
 
+    /**
+     * Reader prefetch and the download queue can ask for the same viewer page
+     * at the same time. Share one request instead of issuing two.
+     */
     private suspend fun resolveImageUrl(viewerUrl: String): String {
         imageUrlCache[viewerUrl]?.let { return it }
-        val html = fetchPageHtmlWithRetry(viewerUrl)
-        val document = Jsoup.parse(html, viewerUrl)
-        val wantOriginal = prefs.wantOriginal && prefs.hasLoginCookie
-        return parseImageUrl(document, wantOriginal).also { cacheImageUrl(viewerUrl, it) }
+        val pending = CompletableDeferred<String>()
+        val existing = pendingImageUrls.putIfAbsent(viewerUrl, pending)
+        if (existing != null) return existing.await()
+
+        try {
+            val html = fetchPageHtmlWithRetry(viewerUrl)
+            val document = Jsoup.parse(html, viewerUrl)
+            val wantOriginal = prefs.wantOriginal && prefs.hasLoginCookie
+            val imageUrl = parseImageUrl(document, wantOriginal)
+            cacheImageUrl(viewerUrl, imageUrl)
+            pending.complete(imageUrl)
+            return imageUrl
+        } catch (error: Throwable) {
+            pending.completeExceptionally(error)
+            throw error
+        } finally {
+            pendingImageUrls.remove(viewerUrl, pending)
+        }
     }
 
     private fun cacheImageUrl(viewerUrl: String, imageUrl: String) {
@@ -421,33 +445,72 @@ abstract class Ehentai :
     private suspend fun fetchPageHtml(url: String): String {
         checkExhentaiAccess()
         throttlePageRequest()
-        return client.get(url, pageHeaders(url), CacheControl.FORCE_NETWORK).use { response ->
+        return client.get(url, pageHeaders(url), CacheControl.FORCE_NETWORK, ensureSuccess = false).use { response ->
             val finalUrl = response.request.url.toString()
-            response.body.string().also { html -> rejectLoginPage(finalUrl, html) }
+            val html = response.body.string()
+            rejectLoginPage(finalUrl, html)
+            if (!response.isSuccessful) {
+                throw EhentaiHttpException(
+                    statusCode = response.code,
+                    retryAfterHeader = response.header("Retry-After"),
+                    message = "HTTP ${response.code} for $finalUrl",
+                )
+            }
+            html
         }
     }
 
+    /**
+     * Bounded retries only: a persistent 429/5xx or transport failure is
+     * reported instead of being retried forever. A 429 is retried once, and
+     * only when the server supplied a short Retry-After.
+     */
     private suspend fun fetchPageHtmlWithRetry(url: String): String {
         var lastError: Exception? = null
         var retryNumber = 0
         while (true) {
             try {
                 return fetchPageHtml(url)
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Exception) {
                 lastError = error
-                if (!EhentaiRetryPolicy.isRetryablePageFailure(error)) break
+                val retryAfterHeader = (error as? EhentaiHttpException)?.retryAfterHeader
+                val retryAfterMs = EhentaiRetryPolicy.retryAfterMillis(retryAfterHeader)
+                val retryable = if (error is EhentaiHttpException && error.statusCode == 429) {
+                    EhentaiRetryPolicy.shouldRetryRateLimit(retryNumber, retryAfterMs)
+                } else {
+                    EhentaiRetryPolicy.isRetryablePageFailure(error) &&
+                        retryNumber < EhentaiRetryPolicy.MAX_PAGE_RETRIES
+                }
+                if (!retryable) break
+                // A Retry-After we cannot honor inline (HTTP date, or longer
+                // than the reader is willing to wait) is a stop signal, not a
+                // hint to retry sooner.
+                if (retryAfterHeader != null &&
+                    (retryAfterMs == null || retryAfterMs > EhentaiRetryPolicy.MAX_RETRY_AFTER_WAIT_MS)
+                ) {
+                    break
+                }
                 retryNumber++
-                delay(EhentaiRetryPolicy.retryDelayMs(retryNumber))
+                delay(retryAfterMs ?: EhentaiRetryPolicy.retryDelayMs(retryNumber))
             }
         }
+        val finalError = checkNotNull(lastError)
+        if (finalError is EhentaiHttpException || finalError is EhentaiLoginRequiredException) {
+            throw finalError
+        }
         throw Exception(
-            "Failed to fetch $url after ${retryNumber + 1} attempts (${lastError.message}). Check the network, User-Agent and 登录 Cookie settings.",
-            lastError,
+            "Failed to fetch $url after ${retryNumber + 1} attempts (${finalError.message}). Check the network, User-Agent and 登录 Cookie settings.",
+            finalError,
         )
     }
 
+    /**
+     * Cheap string checks on purpose: this runs for every list/gallery/viewer
+     * page, and a full Jsoup parse here duplicated the caller's parse.
+     */
     private fun rejectLoginPage(url: String, html: String) {
-        val document = Jsoup.parse(html, url)
         if (html.contains("temporarily banned", ignoreCase = true) ||
             html.contains("excessive request rate", ignoreCase = true)
         ) {
@@ -456,8 +519,8 @@ abstract class Ehentai :
             )
         }
         val redirectedToLogin = url.contains("bounce_login.php") ||
-            document.title().contains("Login", ignoreCase = true) ||
-            document.selectFirst("form[name=ipb_login_form]") != null
+            LOGIN_TITLE_REGEX.containsMatchIn(html) ||
+            LOGIN_FORM_REGEX.containsMatchIn(html)
         if (!redirectedToLogin) return
 
         val endpoint = when {
@@ -466,7 +529,7 @@ abstract class Ehentai :
             url.toHttpUrl().host == Constants.DOMAIN_EXHENTAI -> "ExHentai"
             else -> "E-Hentai 登录"
         }
-        throw Exception(
+        throw EhentaiLoginRequiredException(
             "${endpoint}请求返回了登录页。请确认三个 Cookie 来自同一浏览器、同一 Clash 网络出口，且没有复制末尾标点；" +
                 "如果刚切换代理，请在当前出口重新登录并重新填写 ipb_member_id、ipb_pass_hash、igneous。",
         )
@@ -544,12 +607,12 @@ abstract class Ehentai :
                 .addQueryParameter("tagset", prefs.accountTagSetNumber.toString())
                 .build()
                 .toString()
-            runCatching {
+            try {
                 val document = Jsoup.parse(fetchPageHtmlWithRetry(tagUrl), tagUrl)
-                parseAccountTagSet(document)
-            }.onSuccess { tagSet ->
-                prefs.saveAccountTagSet(tagSet)
-            }.onFailure { error ->
+                prefs.saveAccountTagSet(parseAccountTagSet(document))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
                 throw Exception(
                     "无法读取 E-Hentai /mytags。请重新获取三个 Cookie，并确保它们来自当前 Clash 节点和同一个浏览器会话。",
                     error,
@@ -605,6 +668,8 @@ abstract class Ehentai :
         private const val MAX_PAGE_CURSOR_ENTRIES = 128
         private const val MAX_WATCHED_FEED_ENTRIES = 32
         private const val ACCOUNT_TAG_CACHE_TTL_MS = 10 * 60 * 1000L
+        private val LOGIN_TITLE_REGEX = Regex("""<title[^>]*>[^<]*\blogin\b""", RegexOption.IGNORE_CASE)
+        private val LOGIN_FORM_REGEX = Regex("""<form[^>]*\bname\s*=\s*["']?ipb_login_form""", RegexOption.IGNORE_CASE)
     }
 }
 

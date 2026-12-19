@@ -49,7 +49,7 @@ Komiic 的插件设置提供“登录状态”“图片额度 / 下载状态”�
 
 本机 Suwayomi 已验证游客状态、图片额度查询和章节下载；真实账号登录和手机 Komikku 界面尚未验证。
 
-当前主分支版本：E-Hentai `1.6.36`、Komiic `1.6.13`、Super Hentais `1.6.1`。正式 APK/JAR 和校验清单只由 Actions 签名并发布到 `repo` 分支与 GitHub Releases。
+当前主分支版本：E-Hentai `1.6.37`、Komiic `1.6.13`、Super Hentais `1.6.1`。正式 APK/JAR 和校验清单只由 Actions 签名并发布到 `repo` 分支与 GitHub Releases。
 
 ## Build
 
