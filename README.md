@@ -24,6 +24,16 @@ Every push and pull request runs a tracked-file credential scan. Signing materia
 
 Super Hentais 1.6.2 changes from the historical certificate to the Hyperion release certificate. Android cannot install it over 1.6.1. Back up your library before migrating; the package name and manga source ID stay the same. E-Hentai and Hyperion Komiic do not change signatures.
 
+## Full Hyperion catalog
+
+```text
+https://raw.githubusercontent.com/HyperionHXH/E-extensions/hyperion-full/index.json
+```
+
+This separate endpoint combines Hyperion-maintained releases with packages rebuilt from [Keiyoushi source](https://github.com/keiyoushi/extensions-source) and signed by Hyperion. A weekly workflow checks for source updates and publishes only after every build shard and signature is verified. It does not modify the original aggregate or Keiyoushi releases.
+
+Already-installed Keiyoushi packages cannot be overwritten with Hyperion builds because the signing certificates differ. Keep the original repository for those packages, or back up before migrating. Triomi on iOS follows the catalog link to its separate JavaScript rules; it does not install APKs.
+
 ## E-Hentai features
 
 - Normal search and account favorites.
