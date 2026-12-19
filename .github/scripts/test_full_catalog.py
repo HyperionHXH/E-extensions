@@ -32,6 +32,16 @@ class FullCatalogTest(unittest.TestCase):
     def assemble(self):
         catalog.assemble(self.shards, self.plan, self.own, self.output, 'upstream', 'maintained')
 
+    def test_verifier_accepts_each_output_format_and_rejects_other_signers(self):
+        for prefix in ("Signer #1", "V1 Signer:", "V2 Signer:", "V3 Signer:"):
+            with self.subTest(prefix=prefix):
+                valid = f"{prefix} certificate SHA-256 digest: {catalog.CERT}\n"
+                catalog.certificate(valid)
+                with self.assertRaisesRegex(ValueError, "Hyperion certificate"):
+                    catalog.certificate(valid + f"Signer #2 certificate SHA-256 digest: {'0' * 64}\n")
+        with self.assertRaisesRegex(ValueError, "Hyperion certificate"):
+            catalog.certificate(f"V2 Signer: public key SHA-256 digest: {catalog.CERT}\n")
+
     def test_missing_shard_does_not_publish(self):
         with self.assertRaisesRegex(ValueError, 'incomplete upstream build'):
             self.assemble()

@@ -53,7 +53,11 @@ def command(*args):
 
 
 def certificate(output):
-    digests = re.findall(r"(?:Signer #\d+|V[1-4] Signer) certificate SHA-256 digest:\s*([0-9a-fA-F:]+)", output)
+    digests = re.findall(
+        r"^(?:Signer #\d+|V[1-4] Signer):? certificate SHA-256 digest:[ \t]*([0-9a-fA-F:]+)[ \t]*$",
+        output,
+        re.MULTILINE,
+    )
     if not digests or {value.replace(":", "").lower() for value in digests} != {CERT}:
         raise ValueError("Artifact does not have the Hyperion certificate")
 

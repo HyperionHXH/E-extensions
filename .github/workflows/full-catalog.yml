@@ -6,6 +6,9 @@ on:
       upstream_revision:
         description: 'Optional Keiyoushi source commit SHA (defaults to current main)'
         type: string
+      reuse_build_run:
+        description: 'Optional successful build-stage run ID from this workflow'
+        type: string
   schedule:
     - cron: '29 5 * * 1'
 
@@ -22,10 +25,12 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       maintained: ${{ steps.plan.outputs.maintained }}
       upstream: ${{ steps.source.outputs.sha }}
+      reuse: ${{ steps.plan.outputs.reuse }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -54,8 +59,34 @@ jobs:
           path: maintained
           persist-credentials: false
       - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_BUILD_RUN: ${{ inputs.reuse_build_run }}
+          UPSTREAM_SHA: ${{ steps.source.outputs.sha }}
         run: |
           python .github/scripts/full-catalog.py plan upstream maintained plan.json
+          if [[ -n "$REUSE_BUILD_RUN" ]]; then
+            [[ "$REUSE_BUILD_RUN" =~ ^[0-9]+$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REUSE_BUILD_RUN" > reuse.json
+            jq -e '.path == ".github/workflows/full-catalog.yml" and .head_branch == "main" and .event == "workflow_dispatch" and .status == "completed"' reuse.json
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$REUSE_BUILD_RUN/jobs?per_page=100" \
+              --jq '.jobs[] | select(.name | startswith("build (")) | .conclusion' > conclusions.txt
+            test "$(wc -l < conclusions.txt)" = "$(jq length plan.json)"
+            test "$(sort -u conclusions.txt)" = success
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$REUSE_BUILD_RUN/artifacts?per_page=100" \
+              --jq '.artifacts[] | select(.expired == false) | .name' | sort > artifacts.txt
+            jq -r --arg sha "$UPSTREAM_SHA" '.[] | "unsigned-\($sha)-\(.id)"' plan.json | sort > expected.txt
+            comm -23 expected.txt artifacts.txt > missing.txt
+            if [[ -s missing.txt ]]; then
+              # First production run used unversioned names; pin its known source.
+              test "$REUSE_BUILD_RUN" = 50505030396
+              test "$UPSTREAM_SHA" = d39460e4fa78c36ea33b51eead0e2a8539167833
+              jq -r '.[] | "unsigned-\(.id)"' plan.json | sort > expected.txt
+              comm -23 expected.txt artifacts.txt > missing.txt
+              test ! -s missing.txt
+            fi
+          fi
+          printf 'reuse=%s\n' "$REUSE_BUILD_RUN" >> "$GITHUB_OUTPUT"
           maintained=$(git -C maintained rev-parse HEAD)
           if [[ "$GITHUB_EVENT_NAME" == schedule ]] &&
              curl -fsS --max-time 15 https://raw.githubusercontent.com/HyperionHXH/E-extensions/hyperion-full/build-info.json -o current.json &&
@@ -69,7 +100,7 @@ jobs:
 
   build:
     needs: plan
-    if: needs.plan.outputs.matrix != '[]'
+    if: needs.plan.outputs.matrix != '[]' && needs.plan.outputs.reuse == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -112,17 +143,21 @@ jobs:
           done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: unsigned-${{ matrix.shard.id }}
+          name: unsigned-${{ needs.plan.outputs.upstream }}-${{ matrix.shard.id }}
           path: artifacts
           if-no-files-found: error
           retention-days: 2
 
   sign:
     needs: [plan, build]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.plan.outputs.reuse != ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: false
       max-parallel: 12
@@ -140,8 +175,10 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: unsigned-${{ matrix.shard.id }}
+          name: ${{ needs.plan.outputs.reuse == '50505030396' && format('unsigned-{0}', matrix.shard.id) || format('unsigned-{0}-{1}', needs.plan.outputs.upstream, matrix.shard.id) }}
           path: artifacts
+          github-token: ${{ needs.plan.outputs.reuse != '' && github.token || '' }}
+          run-id: ${{ needs.plan.outputs.reuse || github.run_id }}
       - name: Prepare Android signing tools
         run: test -x "$ANDROID_HOME/build-tools/37.0.0/apksigner" && test -x "$ANDROID_HOME/build-tools/37.0.0/aapt"
       - name: Sign and verify packages without running upstream code
