@@ -59,6 +59,20 @@ def main() -> None:
         json.dumps(legacy_extensions, ensure_ascii=False, separators=(",", ":")) + "\n",
         encoding="utf-8",
     )
+    # Komikku resolves legacy index.min.json URLs through sibling repo.json.
+    legacy_repo = {
+        "index_v2": "https://raw.githubusercontent.com/HyperionHXH/E-extensions/repo/index.json",
+        "meta": {
+            "name": modern_template["name"],
+            "shortName": modern_template["badgeLabel"],
+            "website": modern_template["contact"]["website"],
+            "signingKeyFingerprint": modern_template["signingKey"],
+        },
+    }
+    (args.output / "repo.json").write_text(
+        json.dumps(legacy_repo, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     (args.output / "checksums.json").write_text(
         json.dumps(checksums, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",

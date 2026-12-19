@@ -179,6 +179,6 @@ jobs:
             git rm -rf . || true
           fi
           cp -R repo-output/. .
-          git add index.json index.min.json checksums.json apk jar
+          git add repo.json index.json index.min.json checksums.json apk jar
           git diff --cached --quiet || git commit -m "Publish extension repository from $GITHUB_SHA"
           git push origin HEAD:repo

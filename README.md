@@ -2,15 +2,15 @@
 
 Personal Mihon/Suwayomi extension repository. It maintains E-Hentai/ExHentai, Komiic, and the recovered Super Hentais source.
 
-## Mihon repository
+## Mihon and Komikku repository
 
-Current Mihon versions use:
+Current Mihon and Komikku versions use:
 
 ```text
 https://raw.githubusercontent.com/HyperionHXH/E-extensions/repo/index.json
 ```
 
-Older Mihon/Suwayomi builds can use:
+Older Mihon/Suwayomi builds can use the legacy index. Komikku also accepts this URL and follows the repository metadata to the current index:
 
 ```text
 https://raw.githubusercontent.com/HyperionHXH/E-extensions/repo/index.min.json
