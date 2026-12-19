@@ -1,0 +1,279 @@
+name: Publish Hyperion full catalog
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_revision:
+        description: 'Optional Keiyoushi source commit SHA (defaults to current main)'
+        type: string
+  schedule:
+    - cron: '29 5 * * 1'
+
+permissions: {}
+
+concurrency:
+  group: hyperion-full-catalog
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      maintained: ${{ steps.plan.outputs.maintained }}
+      upstream: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check full catalog assembly contracts
+        run: python -m unittest discover -s .github/scripts -p test_full_catalog.py
+      - id: source
+        env:
+          REQUESTED: ${{ inputs.upstream_revision }}
+        run: |
+          sha="$REQUESTED"
+          if [[ -z "$sha" ]]; then
+            sha=$(git ls-remote https://github.com/keiyoushi/extensions-source.git refs/heads/main | cut -f1)
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: keiyoushi/extensions-source
+          ref: ${{ steps.source.outputs.sha }}
+          path: upstream
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: repo
+          path: maintained
+          persist-credentials: false
+      - id: plan
+        run: |
+          python .github/scripts/full-catalog.py plan upstream maintained plan.json
+          maintained=$(git -C maintained rev-parse HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] &&
+             curl -fsS --max-time 15 https://raw.githubusercontent.com/HyperionHXH/E-extensions/hyperion-full/build-info.json -o current.json &&
+             jq -e --arg upstream "$(git -C upstream rev-parse HEAD)" --arg maintained "$maintained" \
+               '.upstream == $upstream and .maintained == $maintained' current.json >/dev/null; then
+            echo 'matrix=[]' >> "$GITHUB_OUTPUT"
+          else
+            printf 'matrix=%s\n' "$(jq -c . plan.json)" >> "$GITHUB_OUTPUT"
+          fi
+          printf 'maintained=%s\n' "$maintained" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: keiyoushi/extensions-source
+          ref: ${{ needs.plan.outputs.upstream }}
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          java-version: '25'
+          distribution: temurin
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+        with:
+          cache-read-only: true
+      - name: Install upstream Android platform
+        run: |
+          version=$(sed -n 's/^android-sdk-compile = "\([0-9]*\)"$/\1/p' gradle/kei.versions.toml)
+          test -n "$version"
+          test -d "$ANDROID_HOME/platforms/android-$version" || sdkmanager "platforms;android-$version"
+      - name: Build all modules in the shard without signing credentials
+        env:
+          MODULES: ${{ toJSON(matrix.shard.modules) }}
+        run: |
+          mapfile -t modules < <(jq -r '.[]' <<< "$MODULES")
+          tasks=()
+          for module in "${modules[@]}"; do
+            tasks+=(":src:${module//\//:}:assembleRelease")
+          done
+          ./gradlew "${tasks[@]}" --no-daemon --max-workers=4
+          for module in "${modules[@]}"; do
+            build="src/$module/build"
+            destination="artifacts/$module"
+            mkdir -p "$destination/outputs/apk/release" "$destination/intermediates/extension_jar/release"
+            cp "$build/keiyoushi-source-info.json" "$destination/"
+            cp "$build/outputs/apk/release/"*.apk "$destination/outputs/apk/release/"
+            cp "$build/intermediates/extension_jar/release/unsigned.jar" "$destination/intermediates/extension_jar/release/"
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: unsigned-${{ matrix.shard.id }}
+          path: artifacts
+          if-no-files-found: error
+          retention-days: 2
+
+  sign:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: keiyoushi/extensions-source
+          ref: ${{ needs.plan.outputs.upstream }}
+          path: upstream
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: unsigned-${{ matrix.shard.id }}
+          path: artifacts
+      - name: Prepare Android signing tools
+        run: test -x "$ANDROID_HOME/build-tools/37.0.0/apksigner" || sdkmanager 'build-tools;37.0.0'
+      - name: Sign and verify packages without running upstream code
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          MODULES: ${{ toJSON(matrix.shard.modules) }}
+          SHARD: ${{ matrix.shard.id }}
+          UPSTREAM_SHA: ${{ needs.plan.outputs.upstream }}
+        run: |
+          test -n "$SIGNING_KEY"
+          test -n "$SIGNING_PASSWORD"
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$SIGNING_KEY" | base64 --decode > "$key"
+          unset SIGNING_KEY
+          sdk="$ANDROID_HOME/build-tools/37.0.0"
+          tag="full-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${SHARD}"
+          python .github/scripts/full-catalog.py sign upstream artifacts signed "$key" \
+            "$MODULES" "$tag" "$UPSTREAM_SHA" "$sdk/apksigner" "$sdk/aapt"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: signed-${{ matrix.shard.id }}
+          path: signed
+          if-no-files-found: error
+          retention-days: 2
+
+  publish-assets:
+    needs: [plan, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: keiyoushi/extensions-source
+          ref: ${{ needs.plan.outputs.upstream }}
+          path: upstream
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: signed-${{ matrix.shard.id }}
+          path: signed
+      - name: Upload verified APKs, JARs and upstream license
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ needs.plan.outputs.upstream }}
+        run: |
+          python .github/scripts/full-catalog.py verify signed
+          tag=$(jq -er .tag signed/shard.json)
+          if ! gh release view "$tag" >/dev/null; then
+            license=(upstream/LICENSE)
+            if [[ -f upstream/NOTICE ]]; then license+=(upstream/NOTICE); fi
+            gh release create "$tag" signed/*.apk signed/*.jar "${license[@]}" \
+              --target "$GITHUB_SHA" --title "Hyperion Extensions · $tag" \
+              --notes "Built from [Keiyoushi extensions-source](https://github.com/keiyoushi/extensions-source/tree/$UPSTREAM_SHA), redistributed under its license and signed by Hyperion. Not an official Keiyoushi release." \
+              --latest=false
+          fi
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .id)
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
+            --jq '.[] | select(.state == "uploaded") | [.name, .digest] | @tsv' > published.tsv
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          expected = json.loads(Path('signed/shard.json').read_text())['checksums']
+          published = dict(line.split('\t') for line in Path('published.tsv').read_text().splitlines())
+          if any(published.get(name) != f'sha256:{digest}' for name, digest in expected.items()):
+              raise SystemExit('Published release digest mismatch')
+          PY
+
+  publish-index:
+    needs: [plan, publish-assets]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.plan.outputs.maintained }}
+          path: maintained
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: signed-*
+          path: shards
+      - name: Assemble complete release index
+        env:
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+          MAINTAINED_SHA: ${{ needs.plan.outputs.maintained }}
+          UPSTREAM_SHA: ${{ needs.plan.outputs.upstream }}
+        run: |
+          printf '%s\n' "$MATRIX" > plan.json
+          python .github/scripts/full-catalog.py assemble shards plan.json maintained index-output "$UPSTREAM_SHA" "$MAINTAINED_SHA"
+      - name: Publish dedicated catalog branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ needs.plan.outputs.upstream }}
+        run: |
+          gh auth setup-git
+          url="https://github.com/$GITHUB_REPOSITORY.git"
+          if git ls-remote --exit-code --heads "$url" hyperion-full; then
+            git clone --depth=1 --branch hyperion-full "$url" catalog
+          else
+            status=$?
+            test "$status" = 2 || exit "$status"
+            git init --initial-branch=hyperion-full catalog
+            git -C catalog remote add origin "$url"
+          fi
+          cp index-output/*.json catalog/
+          git -C catalog config user.name github-actions[bot]
+          git -C catalog config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git -C catalog add index.json extensions.json build-info.json
+          if ! git -C catalog diff --cached --quiet; then
+            git -C catalog commit -m "Publish Hyperion catalog from $UPSTREAM_SHA"
+            git -C catalog push origin HEAD:hyperion-full
+          fi
