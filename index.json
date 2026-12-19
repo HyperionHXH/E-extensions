@@ -33,6 +33,27 @@
         ]
       },
       {
+        "name": "Super Hentais",
+        "packageName": "eu.kanade.tachiyomi.extension.pt.superhentais",
+        "resources": {
+          "apkUrl": "https://github.com/HyperionHXH/E-extensions/releases/download/superhentais-v1.6.2/tachiyomi-pt.superhentais-v1.6.2.apk",
+          "iconUrl": "https://raw.githubusercontent.com/HyperionHXH/E-extensions/main/src/pt/superhentais/res/mipmap-xhdpi/ic_launcher.png",
+          "jarUrl": "https://github.com/HyperionHXH/E-extensions/releases/download/superhentais-v1.6.2/tachiyomi-pt.superhentais-v1.6.2.jar"
+        },
+        "extensionLib": "1.6",
+        "versionCode": "2",
+        "versionName": "1.6.2",
+        "contentWarning": "CONTENT_WARNING_NSFW",
+        "sources": [
+          {
+            "id": "6434607482102119984",
+            "name": "Super Hentais",
+            "language": "pt-BR",
+            "homeUrl": "https://superhentais.com"
+          }
+        ]
+      },
+      {
         "name": "Komiic",
         "packageName": "eu.kanade.tachiyomi.extension.zh.komiic",
         "resources": {
