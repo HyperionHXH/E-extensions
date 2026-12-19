@@ -70,7 +70,7 @@ jobs:
   build:
     needs: plan
     if: needs.plan.outputs.matrix != '[]'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       contents: read
@@ -92,11 +92,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
         with:
           cache-read-only: true
-      - name: Install upstream Android platform
-        run: |
-          version=$(sed -n 's/^android-sdk-compile = "\([0-9]*\)"$/\1/p' gradle/kei.versions.toml)
-          test -n "$version"
-          test -d "$ANDROID_HOME/platforms/android-$version" || sdkmanager "platforms;android-$version"
       - name: Build all modules in the shard without signing credentials
         env:
           MODULES: ${{ toJSON(matrix.shard.modules) }}
@@ -124,7 +119,7 @@ jobs:
 
   sign:
     needs: [plan, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
       contents: read
@@ -148,7 +143,7 @@ jobs:
           name: unsigned-${{ matrix.shard.id }}
           path: artifacts
       - name: Prepare Android signing tools
-        run: test -x "$ANDROID_HOME/build-tools/37.0.0/apksigner" || sdkmanager 'build-tools;37.0.0'
+        run: test -x "$ANDROID_HOME/build-tools/37.0.0/apksigner" && test -x "$ANDROID_HOME/build-tools/37.0.0/aapt"
       - name: Sign and verify packages without running upstream code
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
