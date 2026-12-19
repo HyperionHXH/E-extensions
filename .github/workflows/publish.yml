@@ -15,6 +15,8 @@ on:
       - settings.gradle.kts
       - src/en/ehentai/**
       - src/zh/komiic/**
+      - src/pt/superhentais/**
+      - lib/unpacker/**
 
 permissions: {}
 
@@ -36,6 +38,10 @@ jobs:
             title: Komiic
             module: :src:zh:komiic
             source-dir: src/zh/komiic
+          - slug: superhentais
+            title: Super Hentais
+            module: :src:pt:superhentais
+            source-dir: src/pt/superhentais
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -48,6 +54,13 @@ jobs:
 
       - name: Scan tracked files
         run: python .github/scripts/security-scan.py
+
+      - name: Check out existing signed releases
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: repo
+          path: published-extensions
+          persist-credentials: false
 
       - name: Set up Java
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
@@ -82,9 +95,16 @@ jobs:
           JAR=$(find "${{ matrix.source-dir }}/build/outputs/jar/release" -name '*.jar' -print -quit)
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -print | sort -V | tail -1)
           VERSION=$(python -c "import json; print(json.load(open('$INFO'))['versionName'])")
+          PREVIOUS_APK="published-extensions/apk/$(basename "$APK")"
+          PREVIOUS_JAR="published-extensions/jar/$(basename "$JAR")"
+          if [[ -f "$PREVIOUS_APK" || -f "$PREVIOUS_JAR" ]]; then
+            test -f "$PREVIOUS_APK" && test -f "$PREVIOUS_JAR"
+            APK="$PREVIOUS_APK"
+            JAR="$PREVIOUS_JAR"
+          fi
           CERT_OUTPUT=$($APKSIGNER verify --print-certs "$APK")
           CERT=$(printf '%s\n' "$CERT_OUTPUT" | sed -n 's/.*SHA-256 digest:[[:space:]]*//p' | head -1 | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
-          test "${#CERT}" -eq 64 || { printf '%s\n' "$CERT_OUTPUT"; echo "Unable to extract APK signing certificate digest"; exit 1; }
+          test "$CERT" = d70301d33161d183345fa7cd4d651cd0ff892ea9be280e7a4df4f3c532d02c54 || { echo "Unexpected Hyperion APK signing certificate"; exit 1; }
           TAG="${{ matrix.slug }}-v$VERSION"
           RELEASE_BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG"
           ICON_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/${{ matrix.source-dir }}/res/mipmap-xhdpi/ic_launcher.png"
@@ -155,8 +175,13 @@ jobs:
             TITLE=$(cat "$bundle/title.txt")
             APK=$(find "$bundle" -maxdepth 1 -name '*.apk' -print -quit)
             JAR=$(find "$bundle" -maxdepth 1 -name '*.jar' -print -quit)
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release upload "$TAG" "$APK" "$JAR" --clobber
+            if gh release view "$TAG" --json assets > "$bundle/published-assets.json"; then
+              for asset in "$APK" "$JAR"; do
+                name=$(basename "$asset")
+                digest=$(sha256sum "$asset" | cut -d ' ' -f 1)
+                jq -e --arg name "$name" --arg digest "sha256:$digest" \
+                  '.assets | any(.name == $name and .digest == $digest)' "$bundle/published-assets.json"
+              done
             else
               gh release create "$TAG" "$APK" "$JAR" --title "$TITLE $TAG" --notes "Automated extension release from $GITHUB_SHA"
             fi
