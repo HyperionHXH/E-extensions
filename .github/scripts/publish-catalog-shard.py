@@ -39,13 +39,13 @@ def publish(directory, source, upstream_revision, target):
         expected['NOTICE'] = catalog['sha256'](files['NOTICE'])
     current = release(tag)
     if current is None:
-        gh('release', 'create', tag, '-R', REPO, '--draft', '--target', target,
-           '--title', f'Hyperion Extensions · {tag}', '--latest=false', '--notes',
-           f'Built from [Keiyoushi source](https://github.com/keiyoushi/extensions-source/tree/{upstream_revision}) '
-           'and signed by Hyperion. Not an official Keiyoushi release.')
-        current = release(tag)
-        if current is None:
-            raise ValueError(f'New release draft was not found: {tag}')
+        current = json.loads(gh(
+            'api', '--method', 'POST', f'repos/{REPO}/releases',
+            '-f', f'tag_name={tag}', '-f', f'target_commitish={target}',
+            '-f', f'name=Hyperion Extensions · {tag}', '-F', 'draft=true', '-f', 'make_latest=false',
+            '-f', f'body=Built from [Keiyoushi source](https://github.com/keiyoushi/extensions-source/tree/{upstream_revision}) '
+                  'and signed by Hyperion. Not an official Keiyoushi release.',
+        ))
     release_id = current['id']
     existing = uploaded(release_id)
     missing = []

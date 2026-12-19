@@ -42,6 +42,14 @@ class FullCatalogTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Hyperion certificate"):
             catalog.certificate(f"V2 Signer: public key SHA-256 digest: {catalog.CERT}\n")
 
+    def test_plan_uses_the_same_case_sensitive_module_order_on_windows_and_linux(self):
+        for name in ("zeta", "Zebra"):
+            folder = self.source / "src" / "en" / name
+            folder.mkdir()
+            (folder / "build.gradle.kts").touch()
+        catalog.plan(self.source, self.own, self.plan)
+        self.assertEqual(catalog.read(self.plan)[0]["modules"], ["en/Zebra", "en/example", "en/zeta"])
+
     def test_missing_shard_does_not_publish(self):
         with self.assertRaisesRegex(ValueError, 'incomplete upstream build'):
             self.assemble()

@@ -58,6 +58,15 @@ class ShardPublicationTest(unittest.TestCase):
                 self.publish()
         gh.assert_not_called()
 
+    def test_new_release_uses_id_from_create_response(self):
+        with patch.object(publisher, 'release', return_value=None) as lookup, \
+                patch.object(publisher, 'uploaded', side_effect=[{}, self.complete]) as assets, \
+                patch.object(publisher, 'gh', side_effect=['{"id":42,"draft":true}', '', '']) as gh:
+            self.publish()
+        lookup.assert_called_once_with(self.tag)
+        self.assertEqual([call.args for call in assets.call_args_list], [(42,), (42,)])
+        self.assertEqual(gh.call_args_list[-1].args[-2:], ('--draft=false', '--latest=false'))
+
     def test_already_published_shard_needs_no_writes(self):
         with patch.object(publisher, 'release', return_value={'id': 17, 'draft': False}), \
                 patch.object(publisher, 'uploaded', return_value=self.complete), \

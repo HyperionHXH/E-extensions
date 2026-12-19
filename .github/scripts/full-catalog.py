@@ -33,7 +33,7 @@ def plan(source, maintained, output):
     # an upstream duplicate of one of our independently maintained packages.
     own = {entry["packageName"] for entry in packages(read(maintained / "index.json"))}
     modules = []
-    for path in sorted(source.glob("src/*/*/build.gradle.kts")):
+    for path in sorted(source.glob("src/*/*/build.gradle.kts"), key=lambda path: path.as_posix()):
         lang, module = path.relative_to(source).parts[1:3]
         if not all(re.fullmatch(r"[a-zA-Z0-9_]+", part) for part in (lang, module)):
             raise ValueError(f"Invalid module path: {path}")
