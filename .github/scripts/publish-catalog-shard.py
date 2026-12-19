@@ -5,6 +5,7 @@ import argparse
 import json
 import runpy
 import subprocess
+import time
 from pathlib import Path
 
 catalog = runpy.run_path(str(Path(__file__).with_name('full-catalog.py')))
@@ -60,8 +61,12 @@ def publish(directory, source, upstream_revision, target):
     if missing and not current['draft']:
         raise ValueError(f'Published release assets missing for {tag}')
     if missing:
-        # A rate-limited upload leaves the draft intact for the next run.
-        gh('release', 'upload', tag, '-R', REPO, *missing)
+        # Keep draft progress when GitHub throttles writes. Small spaced batches
+        # stay below the secondary content-creation limits in a single job.
+        for start in range(0, len(missing), 16):
+            if start:
+                time.sleep(8)
+            gh('release', 'upload', tag, '-R', REPO, *missing[start:start + 16])
         existing = uploaded(release_id)
     if any(name not in existing or existing[name]['state'] != 'uploaded'
            or existing[name]['digest'] != f'sha256:{digest}' for name, digest in expected.items()):
