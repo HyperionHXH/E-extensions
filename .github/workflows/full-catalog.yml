@@ -9,6 +9,9 @@ on:
       reuse_build_run:
         description: 'Optional successful build-stage run ID from this workflow'
         type: string
+      resume_signed_run:
+        description: 'Optional completed run with verified signed artifacts for this revision'
+        type: string
   schedule:
     - cron: '29 5 * * 1'
 
@@ -31,6 +34,7 @@ jobs:
       maintained: ${{ steps.plan.outputs.maintained }}
       upstream: ${{ steps.source.outputs.sha }}
       reuse: ${{ steps.plan.outputs.reuse }}
+      signed_run: ${{ steps.plan.outputs.signed_run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -62,6 +66,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REUSE_BUILD_RUN: ${{ inputs.reuse_build_run }}
+          SIGNED_RUN: ${{ inputs.resume_signed_run }}
           UPSTREAM_SHA: ${{ steps.source.outputs.sha }}
         run: |
           python .github/scripts/full-catalog.py plan upstream maintained plan.json
@@ -86,6 +91,28 @@ jobs:
               test ! -s missing.txt
             fi
           fi
+          if [[ -n "$SIGNED_RUN" ]]; then
+            [[ "$SIGNED_RUN" =~ ^[0-9]+$ && -z "$REUSE_BUILD_RUN" ]]
+            endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$SIGNED_RUN"
+            gh api "$endpoint" > signed-run.json
+            jq -e '.path == ".github/workflows/full-catalog.yml" and .head_branch == "main" and .status == "completed"' signed-run.json
+            gh api --paginate "$endpoint/jobs?per_page=100" \
+              --jq '.jobs[] | select(.name | startswith("sign (")) | .conclusion' > signed-conclusions.txt
+            test "$(wc -l < signed-conclusions.txt)" = "$(jq length plan.json)"
+            test "$(sort -u signed-conclusions.txt)" = success
+            gh api --paginate "$endpoint/artifacts?per_page=100" \
+              --jq '.artifacts[] | select(.expired == false) | .name' | sort > signed-artifacts.txt
+            if [[ "$SIGNED_RUN" == 50510419367 ]]; then
+              test "$UPSTREAM_SHA" = d39460e4fa78c36ea33b51eead0e2a8539167833
+              jq -e '.head_sha == "a282a62c13333d2d5877be92b133a3b765aa32cb"' signed-run.json
+              jq -r '.[] | "signed-\(.id)"' plan.json | sort > expected-signed.txt
+            else
+              jq -r --arg sha "$UPSTREAM_SHA" '.[] | "signed-\($sha)-\(.id)"' plan.json | sort > expected-signed.txt
+            fi
+            comm -23 expected-signed.txt signed-artifacts.txt > missing-signed.txt
+            test ! -s missing-signed.txt
+          fi
+          printf 'signed_run=%s\n' "$SIGNED_RUN" >> "$GITHUB_OUTPUT"
           printf 'reuse=%s\n' "$REUSE_BUILD_RUN" >> "$GITHUB_OUTPUT"
           maintained=$(git -C maintained rev-parse HEAD)
           if [[ "$GITHUB_EVENT_NAME" == schedule ]] &&
@@ -100,7 +127,7 @@ jobs:
 
   build:
     needs: plan
-    if: needs.plan.outputs.matrix != '[]' && needs.plan.outputs.reuse == ''
+    if: needs.plan.outputs.matrix != '[]' && needs.plan.outputs.reuse == '' && needs.plan.outputs.signed_run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -151,7 +178,7 @@ jobs:
   sign:
     needs: [plan, build]
     if: >-
-      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' &&
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' && needs.plan.outputs.signed_run == '' &&
       (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.plan.outputs.reuse != ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -202,18 +229,21 @@ jobs:
             "$MODULES" "$tag" "$UPSTREAM_SHA" "$sdk/apksigner" "$sdk/aapt"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: signed-${{ matrix.shard.id }}
+          name: signed-${{ needs.plan.outputs.upstream }}-${{ matrix.shard.id }}
           path: signed
           if-no-files-found: error
           retention-days: 2
 
   publish-assets:
     needs: [plan, sign]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.sign.result == 'success' }}
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.sign.result == 'success' || (needs.sign.result == 'skipped' && needs.plan.outputs.signed_run != ''))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
+      actions: read
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -231,34 +261,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: signed-${{ matrix.shard.id }}
+          name: ${{ needs.plan.outputs.signed_run == '50510419367' && format('signed-{0}', matrix.shard.id) || format('signed-{0}-{1}', needs.plan.outputs.upstream, matrix.shard.id) }}
           path: signed
+          github-token: ${{ needs.plan.outputs.signed_run != '' && github.token || '' }}
+          run-id: ${{ needs.plan.outputs.signed_run || github.run_id }}
       - name: Upload verified APKs, JARs and upstream license
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_SHA: ${{ needs.plan.outputs.upstream }}
-        run: |
-          python .github/scripts/full-catalog.py verify signed
-          tag=$(jq -er .tag signed/shard.json)
-          if ! gh release view "$tag" >/dev/null; then
-            license=(upstream/LICENSE)
-            if [[ -f upstream/NOTICE ]]; then license+=(upstream/NOTICE); fi
-            gh release create "$tag" signed/*.apk signed/*.jar "${license[@]}" \
-              --target "$GITHUB_SHA" --title "Hyperion Extensions · $tag" \
-              --notes "Built from [Keiyoushi extensions-source](https://github.com/keiyoushi/extensions-source/tree/$UPSTREAM_SHA), redistributed under its license and signed by Hyperion. Not an official Keiyoushi release." \
-              --latest=false
-          fi
-          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .id)
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
-            --jq '.[] | select(.state == "uploaded") | [.name, .digest] | @tsv' > published.tsv
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          expected = json.loads(Path('signed/shard.json').read_text())['checksums']
-          published = dict(line.split('\t') for line in Path('published.tsv').read_text().splitlines())
-          if any(published.get(name) != f'sha256:{digest}' for name, digest in expected.items()):
-              raise SystemExit('Published release digest mismatch')
-          PY
+        run: python .github/scripts/publish-catalog-shard.py signed upstream "$UPSTREAM_SHA" "$GITHUB_SHA"
 
   publish-index:
     needs: [plan, publish-assets]
@@ -267,6 +278,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -278,8 +290,10 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          pattern: signed-*
+          pattern: ${{ needs.plan.outputs.signed_run == '50510419367' && 'signed-*' || format('signed-{0}-*', needs.plan.outputs.upstream) }}
           path: shards
+          github-token: ${{ needs.plan.outputs.signed_run != '' && github.token || '' }}
+          run-id: ${{ needs.plan.outputs.signed_run || github.run_id }}
       - name: Assemble complete release index
         env:
           MATRIX: ${{ needs.plan.outputs.matrix }}

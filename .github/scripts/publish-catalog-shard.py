@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Publish a verified shard, resuming an interrupted draft without replacing assets."""
+
+import argparse
+import json
+import runpy
+import subprocess
+from pathlib import Path
+
+catalog = runpy.run_path(str(Path(__file__).with_name('full-catalog.py')))
+REPO = catalog['REPO']
+
+
+def gh(*args):
+    return subprocess.check_output(['gh', *args], text=True, encoding='utf-8')
+
+
+def release(tag):
+    pages = json.loads(gh('api', '--paginate', '--slurp', f'repos/{REPO}/releases?per_page=100'))
+    return next((row for page in pages for row in page if row['tag_name'] == tag), None)
+
+
+def uploaded(release_id):
+    pages = json.loads(gh('api', '--paginate', '--slurp', f'repos/{REPO}/releases/{release_id}/assets?per_page=100'))
+    return {item['name']: item for page in pages for item in page}
+
+
+def publish(directory, source, upstream_revision, target):
+    manifest = catalog['verify_shard'](directory)
+    tag = manifest['tag']
+    files = {name: directory / name for name in manifest['checksums']}
+    for name in ('LICENSE', 'NOTICE'):
+        path = source / name
+        if path.is_file() or name == 'LICENSE':
+            files[name] = path
+    expected = {'LICENSE': catalog['sha256'](files['LICENSE']), **manifest['checksums']}
+    if 'NOTICE' in files:
+        expected['NOTICE'] = catalog['sha256'](files['NOTICE'])
+    current = release(tag)
+    if current is None:
+        gh('release', 'create', tag, '-R', REPO, '--draft', '--target', target,
+           '--title', f'Hyperion Extensions · {tag}', '--latest=false', '--notes',
+           f'Built from [Keiyoushi source](https://github.com/keiyoushi/extensions-source/tree/{upstream_revision}) '
+           'and signed by Hyperion. Not an official Keiyoushi release.')
+        current = release(tag)
+        if current is None:
+            raise ValueError(f'New release draft was not found: {tag}')
+    release_id = current['id']
+    existing = uploaded(release_id)
+    missing = []
+    for name, digest in expected.items():
+        item = existing.get(name)
+        if item is None:
+            missing.append(str(files[name]))
+        elif item['state'] != 'uploaded' and current['draft']:
+            gh('api', '--method', 'DELETE', f"repos/{REPO}/releases/assets/{item['id']}")
+            missing.append(str(files[name]))
+        elif item['state'] != 'uploaded' or item['digest'] != f'sha256:{digest}':
+            raise ValueError(f'Refusing to overwrite a mismatched release asset: {name}')
+    if missing and not current['draft']:
+        raise ValueError(f'Published release assets missing for {tag}')
+    if missing:
+        # A rate-limited upload leaves the draft intact for the next run.
+        gh('release', 'upload', tag, '-R', REPO, *missing)
+        existing = uploaded(release_id)
+    if any(name not in existing or existing[name]['state'] != 'uploaded'
+           or existing[name]['digest'] != f'sha256:{digest}' for name, digest in expected.items()):
+        raise ValueError(f'Incomplete or mismatched release assets for {tag}')
+    if current['draft']:
+        gh('release', 'edit', tag, '-R', REPO, '--draft=false', '--latest=false')
+    print(f'Published and verified {tag}: {len(expected)} assets', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('directory', type=Path)
+    parser.add_argument('source', type=Path)
+    parser.add_argument('upstream_revision')
+    parser.add_argument('target')
+    publish(**vars(parser.parse_args()))
+
+
+if __name__ == '__main__':
+    main()
