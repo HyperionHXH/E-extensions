@@ -14,13 +14,17 @@ import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.addCookie
 import keiyoushi.network.get
+import keiyoushi.network.post
 import keiyoushi.source.KeiSource
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.toJsonRequestBody
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonElement
 import okhttp3.CacheControl
 import okhttp3.Cookie
@@ -101,7 +105,10 @@ abstract class Ehentai :
 
     private val nextPageCursors = ConcurrentHashMap<String, String>()
     private val watchedSeenUrls = ConcurrentHashMap<String, MutableSet<String>>()
+    private val galleryPages = GalleryPages { url -> Jsoup.parse(fetchPageHtmlWithRetry(url.toString()), url.toString()) }
     private val imageUrlCache = ConcurrentHashMap<String, String>()
+    private val viewerUrls = ConcurrentHashMap<String, String>()
+    private val showKeys = ConcurrentHashMap<Pair<String, Long>, String>()
     private val pendingImageUrls = ConcurrentHashMap<String, CompletableDeferred<String>>()
     private val lastPageRequestAt = AtomicLong(0L)
     private val accountTagSyncMutex = Mutex()
@@ -332,62 +339,22 @@ abstract class Ehentai :
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val galleryUrl = absoluteUrl(chapter.url).toHttpUrl()
-        val viewerUrls = ArrayList<String>()
-        val seenViewerUrls = HashSet<String>()
-        var thumbnailPage = 0
-        var expectedThumbnailPages: Int? = null
-
-        while (thumbnailPage < (expectedThumbnailPages ?: Constants.MAX_THUMB_PAGES) &&
-            thumbnailPage < Constants.MAX_THUMB_PAGES
-        ) {
-            val url = galleryUrl.newBuilder().apply {
-                if (thumbnailPage == 0) {
-                    addQueryParameter("nw", "always")
-                } else {
-                    addQueryParameter("p", thumbnailPage.toString())
-                }
-            }.build().toString()
-            val html = fetchPageHtmlWithRetry(url)
-            val document = Jsoup.parse(html, url)
-            val links = parseViewerLinks(document)
-            if (thumbnailPage == 0) {
-                val pageCount = parsePageCount(document)
-                expectedThumbnailPages = when {
-                    pageCount > 0 -> {
-                        // E-Hentai can serve 20 or 40 thumbnails depending on
-                        // the account's display setting. Derive the page size
-                        // from the first response instead of assuming 20.
-                        val thumbnailsPerPage = links.size.takeIf { it > 0 } ?: Constants.THUMBNAILS_PER_PAGE
-                        (pageCount + thumbnailsPerPage - 1) / thumbnailsPerPage
-                    }
-                    else -> parseThumbnailPageCount(document)
-                }
-            }
-            val newLinks = links.filter { seenViewerUrls.add(it) }
-            val expectedPages = expectedThumbnailPages
-            if (expectedPages != null && thumbnailPage + 1 < expectedPages &&
-                (links.isEmpty() || newLinks.isEmpty())
-            ) {
-                throw Exception(
-                    "Gallery pagination returned no new thumbnails for page ${thumbnailPage + 1}; " +
-                        "the site may be rate-limiting this request. Please retry after a short wait.",
-                )
-            }
-            viewerUrls.addAll(newLinks)
-            thumbnailPage++
-            if (links.isEmpty()) break
-        }
-
-        return buildList {
-            viewerUrls.forEachIndexed { index, viewerUrl ->
-                val imageUrl = if (prefs.preResolveImages) resolveImageUrl(viewerUrl) else null
-                add(Page(index, url = viewerUrl, imageUrl = imageUrl))
-            }
+        val eager = prefs.preResolveImages
+        return galleryPages.list(absoluteUrl(chapter.url).toHttpUrl(), eager).mapIndexed { index, url ->
+            val viewer = url.toString()
+            Page(index, url = viewer, imageUrl = if (eager) resolveImageUrl(viewer) else null)
         }
     }
 
-    override suspend fun getImageUrl(page: Page): String = resolveImageUrl(page.url)
+    override suspend fun getImageUrl(page: Page): String {
+        checkExhentaiAccess()
+        val viewer = galleryPages.viewer(page.url.toHttpUrl()).toString()
+        if (viewer != page.url) {
+            viewerUrls[page.url] = viewer
+            if (viewerUrls.size > MAX_IMAGE_CACHE_ENTRIES) viewerUrls.keys.firstOrNull()?.let(viewerUrls::remove)
+        }
+        return resolveImageUrl(viewer)
+    }
 
     /**
      * Reader prefetch and the download queue can ask for the same viewer page
@@ -400,10 +367,7 @@ abstract class Ehentai :
         if (existing != null) return existing.await()
 
         try {
-            val html = fetchPageHtmlWithRetry(viewerUrl)
-            val document = Jsoup.parse(html, viewerUrl)
-            val wantOriginal = prefs.wantOriginal && prefs.hasLoginCookie
-            val imageUrl = parseImageUrl(document, wantOriginal)
+            val imageUrl = resolveViewerImage(viewerUrl)
             cacheImageUrl(viewerUrl, imageUrl)
             pending.complete(imageUrl)
             return imageUrl
@@ -415,6 +379,72 @@ abstract class Ehentai :
         }
     }
 
+    private suspend fun resolveViewerImage(viewerUrl: String): String {
+        val viewer = viewerUrl.toHttpUrl()
+        val page = ViewerPage.parse(viewer)
+        val gallery = page?.let { viewer.host to it.gid }
+        val original = prefs.wantOriginal && prefs.hasLoginCookie
+        val showKey = gallery?.let(showKeys::get)
+        if (!original && page != null && gallery != null && showKey != null) {
+            fetchShowPage(viewer, page, showKey)?.let { return it }
+            showKeys.remove(gallery, showKey)
+        }
+        val html = fetchPageHtmlWithRetry(viewerUrl)
+        val image = parseImageUrl(Jsoup.parse(html, viewerUrl), original)
+        rejectImageQuota(image)
+        if (!original && gallery != null && viewer.host in setOf(Constants.DOMAIN_EHENTAI, Constants.DOMAIN_EXHENTAI)) {
+            SHOW_KEY_REGEX.find(html)?.groupValues?.get(1)?.let { key ->
+                showKeys[gallery] = key
+                if (showKeys.size > 16) showKeys.keys.firstOrNull()?.let(showKeys::remove)
+            }
+        }
+        return image
+    }
+
+    private suspend fun fetchShowPage(viewer: HttpUrl, page: ViewerPage, showKey: String): String? {
+        val api = when (viewer.host) {
+            Constants.DOMAIN_EHENTAI -> "https://api.e-hentai.org/api.php"
+            Constants.DOMAIN_EXHENTAI -> "https://s.exhentai.org/api.php"
+            else -> return null
+        }
+        val headers = Headers.Builder()
+            .add("Referer", viewer.toString())
+            .add("Origin", "${viewer.scheme}://${viewer.host}")
+            .build()
+        throttlePageRequest()
+        val body = ShowPageRequest(page.gid, page.number, page.imageKey, showKey, "showpage").toJsonRequestBody()
+        return client.post(api, headers, body, ensureSuccess = false).use { response ->
+            val retryAfter = response.header("Retry-After")
+            if ((response.code == 404 || response.code == 405) && retryAfter == null) return@use null
+            if (!response.isSuccessful) {
+                throw EhentaiHttpException(response.code, retryAfter, "Image API HTTP ${response.code}")
+            }
+            val text = response.body.string()
+            rejectLoginPage(response.request.url.toString(), text)
+            if (EhentaiRetryPolicy.isExplicitlyBlocked(text) || response.header("cf-mitigated") == "challenge") {
+                throw EhentaiHttpException(response.code, response.header("Retry-After"), "E-Hentai denied the image request")
+            }
+            if (retryAfter != null) {
+                throw EhentaiHttpException(response.code, retryAfter, "E-Hentai deferred the image request")
+            }
+            val parsed = try {
+                text.parseAs<ShowPageResponse>()
+            } catch (_: SerializationException) {
+                return@use null
+            }
+            parsed.error?.let { error ->
+                if (INVALID_SHOW_KEY.matches(error.trim())) return@use null
+                throw IllegalStateException(error)
+            }
+            parsed.imageUrl(viewer)?.also(::rejectImageQuota)
+        }
+    }
+
+    private fun rejectImageQuota(image: String) {
+        val path = image.toHttpUrlOrNull()?.encodedPath
+        check(path != "/509.gif" && path != "/509s.gif") { "E-Hentai image quota exhausted" }
+    }
+
     private fun cacheImageUrl(viewerUrl: String, imageUrl: String) {
         imageUrlCache[viewerUrl] = imageUrl
         if (imageUrlCache.size > MAX_IMAGE_CACHE_ENTRIES) {
@@ -423,13 +453,14 @@ abstract class Ehentai :
     }
 
     override fun imageRequest(page: Page): Request {
+        val viewer = viewerUrls[page.url] ?: page.url
         val imageHeaders = Headers.Builder()
-            .add("Referer", page.url)
+            .add("Referer", viewer)
             .add("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
             .add("Connection", "keep-alive")
-            .add(EhentaiInterceptor.VIEWER_URL_HEADER, page.url)
+            .add(EhentaiInterceptor.VIEWER_URL_HEADER, viewer)
             .build()
-        return GET(imageUrlCache[page.url] ?: page.imageUrl!!, imageHeaders)
+        return GET(imageUrlCache[viewer] ?: page.imageUrl!!, imageHeaders)
     }
 
     override fun getHomeUrl(): String = baseUrl
@@ -668,6 +699,8 @@ abstract class Ehentai :
         private const val MAX_PAGE_CURSOR_ENTRIES = 128
         private const val MAX_WATCHED_FEED_ENTRIES = 32
         private const val ACCOUNT_TAG_CACHE_TTL_MS = 10 * 60 * 1000L
+        private val SHOW_KEY_REGEX = Regex("""\bvar\s+showkey\s*=\s*["']([0-9a-zA-Z]+)["']""")
+        private val INVALID_SHOW_KEY = Regex("(?:invalid|expired) show ?key[.!]?", RegexOption.IGNORE_CASE)
         private val LOGIN_TITLE_REGEX = Regex("""<title[^>]*>[^<]*\blogin\b""", RegexOption.IGNORE_CASE)
         private val LOGIN_FORM_REGEX = Regex("""<form[^>]*\bname\s*=\s*["']?ipb_login_form""", RegexOption.IGNORE_CASE)
     }

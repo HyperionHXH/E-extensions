@@ -27,7 +27,7 @@ tasks.matching { it.name == "kspDebugUnitTestKotlin" }.configureEach {
 
 keiyoushi {
     name = "E-Hentai"
-    versionCode = 37
+    versionCode = 38
     contentWarning = ContentWarning.NSFW
     libVersion = "1.6"
     source {
