@@ -209,6 +209,7 @@ jobs:
 
   publish-assets:
     needs: [plan, sign]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.sign.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -261,6 +262,7 @@ jobs:
 
   publish-index:
     needs: [plan, publish-assets]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.publish-assets.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
