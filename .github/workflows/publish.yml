@@ -8,6 +8,8 @@ on:
     paths:
       - .github/scripts/build-index.py
       - .github/scripts/merge-indexes.py
+      - .github/scripts/store_index.py
+      - .github/scripts/index_pb2.py
       - .github/scripts/security-scan.py
       - .github/workflows/publish.yml
       - build.gradle.kts
@@ -187,8 +189,16 @@ jobs:
             fi
           done
 
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
       - name: Merge extension repository
-        run: python .github/scripts/merge-indexes.py --bundles release-bundles --output repo-output
+        run: |
+          python -m pip install protobuf==7.35.1
+          python -m unittest discover -s .github/scripts -p 'test_store_index.py'
+          python .github/scripts/merge-indexes.py --bundles release-bundles --output repo-output
+          python .github/scripts/store_index.py repo-output
 
       - name: Publish repo branch
         shell: bash
@@ -204,6 +214,6 @@ jobs:
             git rm -rf . || true
           fi
           cp -R repo-output/. .
-          git add repo.json index.json index.min.json checksums.json apk jar
+          git add repo.json index.json index.min.json index.pb checksums.json apk jar
           git diff --cached --quiet || git commit -m "Publish extension repository from $GITHUB_SHA"
           git push origin HEAD:repo

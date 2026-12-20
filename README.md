@@ -12,7 +12,7 @@ Current Mihon and Komikku versions use:
 https://raw.githubusercontent.com/HyperionHXH/E-extensions/repo/index.json
 ```
 
-ShinKu and older Mihon/Suwayomi builds can use the legacy index. ShinKu reads the adjacent [`repo.json`](https://raw.githubusercontent.com/HyperionHXH/E-extensions/repo/repo.json) for the store name and signing certificate. Komikku also accepts this URL and follows the metadata to the current index:
+ShinKu uses the same `index.json` URL: it looks up the adjacent `repo.json` and `index.pb`. Older Mihon/Suwayomi builds can use the legacy index:
 
 ```text
 https://raw.githubusercontent.com/HyperionHXH/E-extensions/repo/index.min.json
@@ -30,9 +30,9 @@ Super Hentais 1.6.2 changes from the historical certificate to the Hyperion rele
 https://raw.githubusercontent.com/HyperionHXH/E-extensions/hyperion-full/index.json
 ```
 
-This separate endpoint combines Hyperion-maintained releases with packages rebuilt from [Keiyoushi source](https://github.com/keiyoushi/extensions-source) and signed by Hyperion. A weekly workflow checks for source updates and publishes only after every build shard and signature is verified. It does not modify the original aggregate or Keiyoushi releases.
+This separate endpoint combines Hyperion-maintained releases with packages rebuilt from [Keiyoushi source](https://github.com/keiyoushi/extensions-source) and signed by Hyperion. Use the same URL in ShinKu, Mihon, and Komikku. This catalog has no legacy `index.min.json` endpoint. A weekly workflow checks for source updates and publishes after all build shards and signatures pass verification. It does not modify the [mixed-signature aggregate](https://github.com/HyperionHXH/Mihon-Extensions) or Keiyoushi releases.
 
-Already-installed Keiyoushi packages cannot be overwritten with Hyperion builds because the signing certificates differ. Keep the original repository for those packages, or back up before migrating. Triomi on iOS follows the catalog link to its separate JavaScript rules; it does not install APKs.
+Already-installed Keiyoushi packages cannot be overwritten with Hyperion builds because the signing certificates differ. Keep the original repository for those packages, or back up before migrating. The maintained-only and full Hyperion stores share a certificate; if ShinKu asks which store to keep, choose the full store to use both catalogs from one URL. Triomi on iOS follows the catalog link to its separate JavaScript rules; it does not install APKs.
 
 ## E-Hentai features
 

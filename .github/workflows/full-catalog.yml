@@ -295,6 +295,9 @@ jobs:
           path: shards
           github-token: ${{ needs.plan.outputs.signed_run != '' && github.token || '' }}
           run-id: ${{ needs.plan.outputs.signed_run || github.run_id }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
       - name: Assemble complete release index
         env:
           MATRIX: ${{ needs.plan.outputs.matrix }}
@@ -303,6 +306,10 @@ jobs:
         run: |
           printf '%s\n' "$MATRIX" > plan.json
           python .github/scripts/full-catalog.py assemble shards plan.json maintained index-output "$UPSTREAM_SHA" "$MAINTAINED_SHA"
+          python -m pip install protobuf==7.35.1
+          python -m unittest discover -s .github/scripts -p 'test_store_index.py'
+          python .github/scripts/store_index.py index-output \
+            --metadata-url "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/hyperion-full/index.json"
       - name: Publish dedicated catalog branch
         env:
           GH_TOKEN: ${{ github.token }}
@@ -318,10 +325,10 @@ jobs:
             git init --initial-branch=hyperion-full catalog
             git -C catalog remote add origin "$url"
           fi
-          cp index-output/*.json catalog/
+          cp index-output/*.json index-output/index.pb catalog/
           git -C catalog config user.name github-actions[bot]
           git -C catalog config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git -C catalog add index.json extensions.json build-info.json
+          git -C catalog add index.json extensions.json build-info.json repo.json index.pb
           if ! git -C catalog diff --cached --quiet; then
             git -C catalog commit -m "Publish Hyperion catalog from $UPSTREAM_SHA"
             git -C catalog push origin HEAD:hyperion-full
