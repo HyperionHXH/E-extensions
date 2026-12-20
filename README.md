@@ -2,7 +2,7 @@
 
 Personal Mihon/Suwayomi extension repository. It maintains E-Hentai/ExHentai, Komiic, and the recovered Super Hentais source.
 
-## Mihon and Komikku repository
+## Mihon, Komikku, and ShinKu repository
 
 Use one URL for all Hyperion-maintained extensions: E-Hentai/ExHentai, Komiic, and Super Hentais. All three use the same Hyperion release certificate. Third-party APKs from the separate aggregate repository retain their original signatures.
 
@@ -12,7 +12,7 @@ Current Mihon and Komikku versions use:
 https://raw.githubusercontent.com/HyperionHXH/E-extensions/repo/index.json
 ```
 
-Older Mihon/Suwayomi builds can use the legacy index. Komikku also accepts this URL and follows the repository metadata to the current index:
+ShinKu and older Mihon/Suwayomi builds can use the legacy index. ShinKu reads the adjacent [`repo.json`](https://raw.githubusercontent.com/HyperionHXH/E-extensions/repo/repo.json) for the store name and signing certificate. Komikku also accepts this URL and follows the metadata to the current index:
 
 ```text
 https://raw.githubusercontent.com/HyperionHXH/E-extensions/repo/index.min.json
